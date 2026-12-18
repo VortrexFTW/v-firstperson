@@ -1,5 +1,5 @@
 <meta>
-	<info title="v-firstperson" author="Vortrex" version="1.0" description="First person camera for Mafia 1 (/firstperson to toggle)" />
+	<info title="v-firstperson" author="Vortrex" version="1.0" description="First person camera for Mafia 1 (toggled with exports)" />
 
 	<script src="client.js" type="client" language="javascript" />
 </meta>

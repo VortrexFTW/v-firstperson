@@ -4,7 +4,7 @@
 
 // First person camera for Mafia 1, made with mafia.camera and the ped head/bone functions.
 //
-// Toggle it with /firstperson, or the exports setEnabled/isEnabled/toggle.
+// There is no command. Other resources turn it on and off with the exports setEnabled/isEnabled/toggle.
 //
 // The camera sits at the local player's eyes (worked out from the neck bone, since the hidden head
 // collapses onto it), the head is hidden so the camera doesn't clip into it, and the mouse looks
@@ -18,7 +18,9 @@ let config = {
 	mouseSensitivity: 0.1, // Degrees per mouse unit
 	invertMouseY: false,
 	fov: 75.0, // Degrees, null keeps the game's
-	eyeHeight: 0.14, // Above the neck bone
+	eyeHeight: 0.14, // Above the neck bone, on foot
+	vehicleEyeHeight: 0.05, // Above the neck bone, in a vehicle (lower, so low roofs don't block the view)
+	vehicleEyeHeightKey: "v.firstPersonHeight", // Element data on a vehicle that replaces vehicleEyeHeight for it (set by the server)
 	eyeForward: 0.1, // In front of the neck bone
 	onFootPitchLimit: 80.0,
 	vehicleYawLimit: 120.0, // Looking around inside a vehicle, relative to its front
@@ -32,16 +34,12 @@ let config = {
 	aimOffsetRight: 0.12,
 	aimOffsetUp: -0.06,
 	aimOffsetSpeed: 8.0, // How fast the camera moves into and out of the aim position (higher is faster)
-	aimTuneCommand: "", // e.g. "fpaim" for /fpaim [forward] [right] [up] to tune the offsets live, "" to disable
 
-	// On-screen readout of the aim state, for tracking down weapon/camera problems
-	debugCommand: "", // e.g. "fpdebug" to toggle the readout, "" to disable
+	// On-screen readout of the aim state, for tracking down weapon/camera problems (setDebugEnabled export)
 	debugPosition: [20, 300],
 	debugTextSize: 14,
 	debugTextColour: 0xFFFFFFFF,
 
-
-	toggleCommand: "firstperson",
 	lookDistance: 20.0, // How far ahead of the eyes getLookPosition is
 };
 
@@ -179,7 +177,13 @@ function processFirstPerson(deltaTime) {
 
 	let forward = config.eyeForward + config.aimOffsetForward * aimBlend;
 	let right = config.aimOffsetRight * aimBlend;
-	let up = config.eyeHeight + config.aimOffsetUp * aimBlend;
+	let eyeHeight = config.eyeHeight;
+	if (vehicle != null) {
+		// Read every frame, so a change on the server shows right away
+		let customEyeHeight = vehicle.getData(config.vehicleEyeHeightKey);
+		eyeHeight = (typeof customEyeHeight == "number") ? customEyeHeight : config.vehicleEyeHeight;
+	}
+	let up = eyeHeight + config.aimOffsetUp * aimBlend;
 
 	// Right of the look direction (yaw 0 faces +Z, yaw 90 faces +X)
 	let rightX = Math.cos(yawRadians);
@@ -231,35 +235,6 @@ bindEventHandler("OnResourceStop", thisResource, function (event, resource) {
 
 // ===========================================================================
 
-if (config.toggleCommand != "") {
-	addCommandHandler(config.toggleCommand, function (command, params) {
-		setEnabled(!enabled);
-		message("First person camera " + (enabled ? "enabled" : "disabled"), COLOUR_WHITE);
-	});
-}
-
-// ===========================================================================
-
-if (config.aimTuneCommand != "") {
-	addCommandHandler(config.aimTuneCommand, function (command, params) {
-		let values = (params || "").trim().split(/\s+/).filter(v => v != "").map(Number);
-		if (values.length > 0 && values.every(v => isFinite(v))) {
-			if (values.length > 0) {
-				config.aimOffsetForward = values[0];
-			}
-			if (values.length > 1) {
-				config.aimOffsetRight = values[1];
-			}
-			if (values.length > 2) {
-				config.aimOffsetUp = values[2];
-			}
-		}
-		message("Aim offset: forward " + config.aimOffsetForward + ", right " + config.aimOffsetRight + ", up " + config.aimOffsetUp, COLOUR_WHITE);
-	});
-}
-
-// ===========================================================================
-
 function formatNumber(value) {
 	return (typeof value == "number") ? value.toFixed(3) : String(value);
 }
@@ -306,18 +281,14 @@ addEventHandler("OnDrawnHUD", function (event) {
 	debugFont.render(getDebugText(), config.debugPosition, game.width, 0.0, 0.0, debugFont.size, config.debugTextColour, false, true, false, true);
 });
 
-if (config.debugCommand != "") {
-	addCommandHandler(config.debugCommand, function (command, params) {
-		debugEnabled = !debugEnabled;
-		message("First person debug " + (debugEnabled ? "enabled" : "disabled"), COLOUR_WHITE);
-	});
-}
-
 // ===========================================================================
 
 exportFunction("setEnabled", setEnabled);
 exportFunction("isEnabled", () => { return enabled; });
 exportFunction("toggle", () => { setEnabled(!enabled); return enabled; });
+exportFunction("setAimOffset", (forward, right, up) => { config.aimOffsetForward = forward; config.aimOffsetRight = right; config.aimOffsetUp = up; }); // For tuning the aim offset live
+exportFunction("setVehicleEyeHeight", (height) => { config.vehicleEyeHeight = height; }); // For tuning the in-vehicle eye height live (not used in vehicles with vehicleEyeHeightKey data)
+exportFunction("setDebugEnabled", (state) => { debugEnabled = !!state; });
 exportFunction("getLookPosition", () => { return (lookPosition != null) ? [lookPosition.x, lookPosition.y, lookPosition.z] : null; }); // [x, y, z] or null
 
 // ===========================================================================
