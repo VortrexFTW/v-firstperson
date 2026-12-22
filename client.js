@@ -9,6 +9,7 @@
 // The camera sits at the local player's eyes (worked out from the neck bone, since the hidden head
 // collapses onto it), the head is hidden so the camera doesn't clip into it, and the mouse looks
 // around. On foot the player turns with the camera, in a vehicle the mouse looks around inside it.
+// Holding lookBehindKey looks straight back (out the rear windshield in a vehicle) until it's released.
 //
 // Other resources can read where the camera looks with the getLookPosition export.
 
@@ -23,8 +24,28 @@ let config = {
 	vehicleEyeHeightKey: "v.firstPersonHeight", // Element data on a vehicle that replaces vehicleEyeHeight for it (set by the server)
 	eyeForward: 0.1, // In front of the neck bone
 	onFootPitchLimit: 80.0,
-	vehicleYawLimit: 120.0, // Looking around inside a vehicle, relative to its front
+	vehicleYawLimit: 165.0, // Looking around inside a vehicle, relative to its front (165 is far enough to see out the rear windshield)
 	vehiclePitchLimit: 60.0,
+	vehicleEyeFollowsLook: false, // In a vehicle, false keeps the eye in front of the neck relative to the vehicle, so looking back doesn't move it into the headrest
+
+	// In a vehicle, turning the head moves the eye toward that side, like a real head turning on the neck.
+	// Looking back puts the eye over that shoulder, so the headless neck isn't in view.
+	// Offsets are relative to the vehicle (right is toward the side being looked at), and blend in as the head turns.
+	headTurnOffsetEnabled: true,
+	headTurnSideAt90: 0.1, // Sideways when looking straight to the side
+	headTurnSideAt180: 0.25, // Sideways when looking straight back (over the shoulder)
+	headTurnForwardAt90: 0.0, // Forward when looking straight to the side (negative is back)
+	headTurnForwardAt180: 0.05, // Forward when looking straight back, keeps the eye ahead of the headrest
+	headTurnUpAt90: 0.0, // Up when looking straight to the side
+	headTurnUpAt180: 0.03, // Up when looking straight back, to see over the shoulder
+	headTurnLookBehindSide: 1, // Which shoulder the look-behind key looks over: 1 is right, -1 is left
+
+	// Holding this key looks straight back. Mouse look pauses while it's held, and the view goes back to where it was on release.
+	lookBehindEnabled: true,
+	lookBehindKey: SDLK_z,
+	lookBehindInVehicle: true,
+	lookBehindOnFoot: true, // The player keeps facing forward, only the camera turns
+	lookBehindPitch: 0.0, // Degrees, the view's pitch while looking back
 
 	// While aiming standing up the gun sits below/right of the eyes, so the camera moves to see it.
 	// Offsets are added to the normal eye position, relative to where the camera looks.
@@ -50,6 +71,7 @@ let yaw = 0.0; // Degrees, absolute on foot and relative to the vehicle's front 
 let pitch = 0.0;
 let wasInVehicle = false;
 let aimBlend = 0.0; // 0 = normal eye position, 1 = full aim offset
+let lookingBehind = false;
 let debugEnabled = false;
 let debugFont = null;
 
@@ -86,6 +108,7 @@ function resetLook() {
 	yaw = (localPlayer != null && !wasInVehicle) ? toDegrees(localPlayer.heading) : 0.0;
 	pitch = 0.0;
 	aimBlend = 0.0;
+	lookingBehind = false;
 }
 
 function setEnabled(state) {
@@ -124,6 +147,35 @@ function isAimOffsetWanted(vehicle) {
 	return config.aimOffsetWhileCrouched || !localPlayer.crouching;
 }
 
+function isLookBehindWanted(vehicle) {
+	if (!config.lookBehindEnabled || config.lookBehindKey == null || gui.cursorEnabled || !isKeyDown(config.lookBehindKey)) {
+		return false;
+	}
+	return (vehicle != null) ? config.lookBehindInVehicle : config.lookBehindOnFoot;
+}
+
+// Eye offset [side, forward, up] for a head turned yaw degrees from the vehicle's front.
+// Side is positive to the right. Grows like a head turning on the neck up to 90, then on toward the shoulder up to 180.
+function getHeadTurnOffset(yaw) {
+	let amount = Math.min(Math.abs(yaw), 180.0);
+	let side;
+	let forward;
+	let up;
+	if (amount <= 90.0) {
+		let t = Math.sin(toRadians(amount));
+		side = config.headTurnSideAt90 * t;
+		forward = config.headTurnForwardAt90 * t;
+		up = config.headTurnUpAt90 * t;
+	} else {
+		let t = (amount - 90.0) / 90.0;
+		t = t * t * (3.0 - 2.0 * t); // Smoothstep, so it eases in and out of the shoulder position
+		side = config.headTurnSideAt90 + (config.headTurnSideAt180 - config.headTurnSideAt90) * t;
+		forward = config.headTurnForwardAt90 + (config.headTurnForwardAt180 - config.headTurnForwardAt90) * t;
+		up = config.headTurnUpAt90 + (config.headTurnUpAt180 - config.headTurnUpAt90) * t;
+	}
+	return [(yaw < 0.0) ? -side : side, forward, up];
+}
+
 function processFirstPerson(deltaTime) {
 	if (localPlayer == null) {
 		return;
@@ -139,27 +191,38 @@ function processFirstPerson(deltaTime) {
 		resetLook();
 	}
 
-	if (!gui.cursorEnabled) {
+	lookingBehind = isLookBehindWanted(vehicle);
+
+	if (!gui.cursorEnabled && !lookingBehind) {
 		let mouse = mafia.camera.mouseDelta;
 		yaw += mouse.x * config.mouseSensitivity;
 		pitch -= mouse.y * config.mouseSensitivity * (config.invertMouseY ? -1 : 1);
 	}
 
-	let absoluteYaw;
+	let absoluteYaw; // Where the camera looks
+	let eyeYaw; // Which way the eye offsets from the neck point
+	let frontYaw = 0.0; // The vehicle's front, in a vehicle
+	let headTurn = null; // [side, forward, up] relative to the vehicle, in a vehicle
 	if (vehicle != null) {
 		mafia.camera.playerTurnEnabled = true;
 		yaw = clamp(normaliseAngle(yaw), -config.vehicleYawLimit, config.vehicleYawLimit);
 		pitch = clamp(pitch, -config.vehiclePitchLimit, config.vehiclePitchLimit);
 
 		let front = vehicle.rotationFront;
-		absoluteYaw = toDegrees(Math.atan2(front.x, front.z)) + yaw;
+		frontYaw = toDegrees(Math.atan2(front.x, front.z));
+		absoluteYaw = frontYaw + (lookingBehind ? 180.0 : yaw);
+		eyeYaw = (config.vehicleEyeFollowsLook && !lookingBehind) ? absoluteYaw : frontYaw;
+		if (config.headTurnOffsetEnabled) {
+			headTurn = getHeadTurnOffset(lookingBehind ? 180.0 * (config.headTurnLookBehindSide < 0 ? -1 : 1) : yaw);
+		}
 	} else {
 		// The player faces wherever the camera looks, so walking forward goes that way
 		mafia.camera.playerTurnEnabled = false;
 		yaw = normaliseAngle(yaw);
 		pitch = clamp(pitch, -config.onFootPitchLimit, config.onFootPitchLimit);
 		localPlayer.heading = toRadians(yaw);
-		absoluteYaw = yaw;
+		absoluteYaw = lookingBehind ? yaw + 180.0 : yaw;
+		eyeYaw = yaw;
 	}
 
 	let neck = localPlayer.getBonePosition("neck");
@@ -168,8 +231,9 @@ function processFirstPerson(deltaTime) {
 	}
 
 	let yawRadians = toRadians(absoluteYaw);
-	let pitchRadians = toRadians(pitch);
-	let aimTarget = isAimOffsetWanted(vehicle) ? 1.0 : 0.0;
+	let eyeYawRadians = toRadians(eyeYaw);
+	let pitchRadians = toRadians(lookingBehind ? config.lookBehindPitch : pitch);
+	let aimTarget = (isAimOffsetWanted(vehicle) && !lookingBehind) ? 1.0 : 0.0;
 	aimBlend += (aimTarget - aimBlend) * Math.min(1.0, config.aimOffsetSpeed * deltaTime);
 	if (Math.abs(aimTarget - aimBlend) < 0.001) {
 		aimBlend = aimTarget;
@@ -185,13 +249,23 @@ function processFirstPerson(deltaTime) {
 	}
 	let up = eyeHeight + config.aimOffsetUp * aimBlend;
 
-	// Right of the look direction (yaw 0 faces +Z, yaw 90 faces +X)
-	let rightX = Math.cos(yawRadians);
-	let rightZ = -Math.sin(yawRadians);
+	// Right of the eye direction (yaw 0 faces +Z, yaw 90 faces +X)
+	let rightX = Math.cos(eyeYawRadians);
+	let rightZ = -Math.sin(eyeYawRadians);
+	let turnX = 0.0;
+	let turnY = 0.0;
+	let turnZ = 0.0;
+	if (headTurn != null) {
+		// Relative to the vehicle's front, whichever way the eye itself offsets
+		let frontYawRadians = toRadians(frontYaw);
+		turnX = Math.cos(frontYawRadians) * headTurn[0] + Math.sin(frontYawRadians) * headTurn[1];
+		turnY = headTurn[2];
+		turnZ = -Math.sin(frontYawRadians) * headTurn[0] + Math.cos(frontYawRadians) * headTurn[1];
+	}
 	let eye = new Vec3(
-		neck.x + Math.sin(yawRadians) * forward + rightX * right,
-		neck.y + up,
-		neck.z + Math.cos(yawRadians) * forward + rightZ * right
+		neck.x + Math.sin(eyeYawRadians) * forward + rightX * right + turnX,
+		neck.y + up + turnY,
+		neck.z + Math.cos(eyeYawRadians) * forward + rightZ * right + turnZ
 	);
 	let direction = new Vec3(
 		Math.sin(yawRadians) * Math.cos(pitchRadians),
@@ -245,7 +319,7 @@ function formatVector(vec) {
 
 function getDebugText() {
 	let lines = [
-		"first person: " + enabled + "  yaw " + formatNumber(yaw) + "  pitch " + formatNumber(pitch) + "  aimBlend " + formatNumber(aimBlend),
+		"first person: " + enabled + "  lookingBehind " + lookingBehind + "  yaw " + formatNumber(yaw) + "  pitch " + formatNumber(pitch) + "  aimBlend " + formatNumber(aimBlend),
 	];
 	if (localPlayer == null) {
 		return lines.join("\n");
@@ -288,6 +362,8 @@ exportFunction("isEnabled", () => { return enabled; });
 exportFunction("toggle", () => { setEnabled(!enabled); return enabled; });
 exportFunction("setAimOffset", (forward, right, up) => { config.aimOffsetForward = forward; config.aimOffsetRight = right; config.aimOffsetUp = up; }); // For tuning the aim offset live
 exportFunction("setVehicleEyeHeight", (height) => { config.vehicleEyeHeight = height; }); // For tuning the in-vehicle eye height live (not used in vehicles with vehicleEyeHeightKey data)
+exportFunction("isLookingBehind", () => { return lookingBehind; });
+exportFunction("setLookBehindKey", (key) => { config.lookBehindKey = key; }); // SDLK_ key code, or null to turn the key off
 exportFunction("setDebugEnabled", (state) => { debugEnabled = !!state; });
 exportFunction("getLookPosition", () => { return (lookPosition != null) ? [lookPosition.x, lookPosition.y, lookPosition.z] : null; }); // [x, y, z] or null
 
